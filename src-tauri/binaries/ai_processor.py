@@ -2,6 +2,9 @@
 ContextMemory AI Processor — Python sidecar for the Tauri app.
 Communicates via JSON-RPC over stdin/stdout.
 
+Uses Cognee for unified graph+vector+relational memory.
+Requires Ollama running locally (http://localhost:11434) for LLM operations.
+
 CRITICAL:  llama-cpp-python (and its CUDA/CLIP backends) print diagnostic
 messages directly to C-level stdout / stderr.  If any of those bytes leak
 into the pipe that Rust reads, the JSON parse on the other side explodes.
@@ -28,7 +31,8 @@ os.dup2(2, 1)                        # fd-1 now points to stderr
 _RAW_STDIN = sys.stdin.buffer
 
 import json
-import time
+import asyncio
+import threading
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -59,20 +63,74 @@ def _recv() -> dict | None:
     return json.loads(text)
 
 
-# Note: Using CPU-only llama-cpp-python v0.3.22 (supports Gemma 4 architecture)
-
-
 # ── paths ────────────────────────────────────────────────────────────
-APP_DATA     = Path(os.getenv("LOCALAPPDATA", "")) / "com.contextmemory.app"
-DB_PATH      = APP_DATA / "lancedb"
-MODELS_PATH  = APP_DATA / "models"
-VISION_MODEL = MODELS_PATH / "gemma-4-vision.gguf"
-PROJ_MODEL   = MODELS_PATH / "gemma-4-vision-mmproj.gguf"
-CONFIG_PATH  = APP_DATA / "sync_config.json"
+APP_DATA      = Path(os.getenv("LOCALAPPDATA", "")) / "com.contextmemory.app"
+MODELS_PATH   = APP_DATA / "models"
+VISION_MODEL  = MODELS_PATH / "gemma-4-vision.gguf"
+PROJ_MODEL    = MODELS_PATH / "gemma-4-vision-mmproj.gguf"
+CONFIG_PATH   = APP_DATA / "sync_config.json"
+METADATA_PATH = APP_DATA / "cognee_metadata.json"
 
-os.makedirs(DB_PATH, exist_ok=True)
 os.makedirs(MODELS_PATH, exist_ok=True)
 
+
+# ── Cognee environment configuration (MUST be set before import) ────
+# Configure storage paths inside writable local AppData folder
+cognee_system_path = APP_DATA / "cognee_system"
+cognee_data_path = APP_DATA / "cognee_data"
+os.makedirs(cognee_system_path, exist_ok=True)
+os.makedirs(cognee_data_path, exist_ok=True)
+
+os.environ["SYSTEM_ROOT_DIRECTORY"] = str(cognee_system_path)
+os.environ["DATA_ROOT_DIRECTORY"]   = str(cognee_data_path)
+
+# LLM — Ollama (local, no real API key needed)
+os.environ["LLM_PROVIDER"]    = "ollama"
+os.environ["LLM_MODEL"]       = "qwen2.5:0.5b"
+os.environ["LLM_ENDPOINT"]    = "http://localhost:11434/v1"
+os.environ["LLM_API_KEY"]     = "ollama"
+
+# Embeddings — FastEmbed (local CPU, no API key needed)
+os.environ["EMBEDDING_PROVIDER"]   = "fastembed"
+os.environ["EMBEDDING_MODEL"]      = "BAAI/bge-small-en-v1.5"
+os.environ["EMBEDDING_DIMENSIONS"] = "384"
+
+# Storage — all local file-based
+os.environ["DB_PROVIDER"]             = "sqlite"
+os.environ["VECTOR_DB_PROVIDER"]      = "lancedb"
+os.environ["GRAPH_DATABASE_PROVIDER"] = "kuzu"
+
+# Skip connection test to avoid hangs if Ollama is slow to respond
+os.environ["COGNEE_SKIP_CONNECTION_TEST"] = "true"
+
+# Disable multi-tenant auth and session caching (single-user local app)
+os.environ["ENABLE_BACKEND_ACCESS_CONTROL"] = "false"
+os.environ["CACHING"] = "false"
+
+# Import cognee after env vars are set
+try:
+    import cognee
+    print("[Cognee] Module loaded successfully", file=sys.stderr)
+except ImportError:
+    print(
+        "[FATAL] cognee is not installed. Run:  pip install 'cognee[fastembed]'",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+# ── Async helper (thread-safe) ──────────────────────────────────────
+_async_loop = asyncio.new_event_loop()
+_cognee_lock = threading.Lock()
+
+
+def _run_async(coro):
+    """Run an async coroutine synchronously. Thread-safe via lock."""
+    with _cognee_lock:
+        return _async_loop.run_until_complete(coro)
+
+
+# ── Config helpers (for sync) ───────────────────────────────────────
 def _read_config():
     try:
         if CONFIG_PATH.exists():
@@ -106,16 +164,103 @@ def get_auto_sync_enabled() -> bool:
     return _read_config().get("auto_sync_enabled", True)
 
 
+# ── Memory Metadata Ledger ──────────────────────────────────────────
+class MemoryLedger:
+    """Lightweight JSON ledger tracking metadata for all memories.
+
+    Cognee manages graph/vector/relational stores internally, but does
+    not expose a simple "list all documents" API.  This ledger provides
+    the admin layer for the UI (vault listing, deletion, sync export).
+    """
+
+    def __init__(self):
+        self._entries: list[dict] = []
+        self._load()
+
+    def _load(self):
+        try:
+            if METADATA_PATH.exists():
+                with open(METADATA_PATH, "r", encoding="utf-8") as f:
+                    self._entries = json.load(f)
+        except Exception:
+            self._entries = []
+
+    def _save(self):
+        try:
+            with open(METADATA_PATH, "w", encoding="utf-8") as f:
+                json.dump(self._entries, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[Ledger] Save error: {e}", file=sys.stderr)
+
+    def add(self, timestamp: str, text: str, image_path: str):
+        self._entries.append({
+            "timestamp": timestamp,
+            "text": text,
+            "image_path": image_path,
+        })
+        self._save()
+
+    def get_all(self) -> list[dict]:
+        return sorted(
+            self._entries,
+            key=lambda x: x.get("timestamp", ""),
+            reverse=True,
+        )
+
+    def delete_by_timestamp(self, timestamp: str):
+        self._entries = [
+            e for e in self._entries if e.get("timestamp") != timestamp
+        ]
+        self._save()
+
+    def count(self) -> int:
+        return len(self._entries)
+
+    def get_dedup_keys(self) -> set:
+        """Return set of text prefixes for deduplication."""
+        return {e.get("text", "")[:80].lower() for e in self._entries}
+
+
+# ── Cognee result helpers ────────────────────────────────────────────
+def _extract_text(result) -> str:
+    """Extract text string from a Cognee search result (handles many formats)."""
+    if isinstance(result, str):
+        return result
+    if hasattr(result, "text"):
+        return str(result.text)
+    if hasattr(result, "payload"):
+        payload = result.payload
+        if hasattr(payload, "text"):
+            return str(payload.text)
+        if isinstance(payload, dict):
+            return payload.get("text", str(payload))
+    if isinstance(result, dict):
+        return result.get("text", result.get("content", str(result)))
+    return str(result)
+
+
+def _extract_image_path(text: str) -> str:
+    """Try to extract the source image path embedded in memory text."""
+    for line in text.split("\n"):
+        line = line.strip()
+        if line.startswith("[Source:") and "Path:" in line:
+            try:
+                path_part = line.split("Path:")[1].split("|")[0].strip().rstrip("]")
+                return path_part
+            except (IndexError, ValueError):
+                pass
+    return ""
+
+
 # ── lazy-loaded AI manager ──────────────────────────────────────────
 class AIManager:
     def __init__(self):
-        self._embed  = None     # SentenceTransformer
-        self._vision = None     # Llama
-        self._table  = None     # LanceDB table
-        self._use_gpu = False   # GPU acceleration toggle
+        self._vision  = None     # Llama (Gemma-4 Vision via llama-cpp-python)
+        self._use_gpu = False    # GPU acceleration toggle
+        self._ledger  = MemoryLedger()
 
     def set_gpu_mode(self, use_gpu: bool):
-        """Toggle GPU mode. If changed, we unload the model to force reload on next use."""
+        """Toggle GPU mode. If changed, unload the model to force reload."""
         if self._use_gpu != use_gpu:
             self._use_gpu = use_gpu
             if self._vision is not None:
@@ -124,30 +269,7 @@ class AIManager:
                 self._vision = None
                 gc.collect()
 
-    # ── loaders ──────────────────────────────────────────────────────
-    def _db(self):
-        if self._table is None:
-            import lancedb, pyarrow as pa
-            db = lancedb.connect(str(DB_PATH))
-            schema = pa.schema([
-                pa.field("vector",     pa.list_(pa.float32(), 384)),
-                pa.field("text",       pa.string()),
-                pa.field("image_path", pa.string()),
-                pa.field("timestamp",  pa.string()),
-            ])
-            # Try to open existing table, create if it doesn't exist
-            try:
-                self._table = db.open_table("context_memory")
-            except Exception:
-                self._table = db.create_table("context_memory", schema=schema)
-        return self._table
-
-    def _embedder(self):
-        if self._embed is None:
-            from sentence_transformers import SentenceTransformer
-            self._embed = SentenceTransformer("all-MiniLM-L6-v2")
-        return self._embed
-
+    # ── Vision model loader (unchanged) ──────────────────────────────
     def _llm(self):
         """Load or return the Gemma4 model (always with CLIP handler)."""
         if self._vision is None:
@@ -163,11 +285,11 @@ class AIManager:
                 pass
             # Offload all layers to GPU if enabled (-1 is a shortcut for all)
             layers = -1 if self._use_gpu else 0
-            
+
             # Use more threads for faster CPU inference
             import multiprocessing
             threads = multiprocessing.cpu_count()
-            
+
             self._vision = Llama(
                 model_path=str(VISION_MODEL),
                 chat_handler=handler,
@@ -181,7 +303,7 @@ class AIManager:
             )
         return self._vision
 
-    # ── actions ──────────────────────────────────────────────────────
+    # ── Vision analysis prompt (unchanged) ───────────────────────────
     ANALYSIS_PROMPT = (
         "You are a visual memory assistant that creates detailed, searchable records of screenshots. "
         "Analyze this screenshot thoroughly and produce a structured summary with ALL of the following sections:\n\n"
@@ -194,11 +316,12 @@ class AIManager:
         "This description will be used to answer questions about the user's activity later."
     )
 
-    def process_image(self, path: str, user_note: str = "") -> str:
-        """Run vision model on a screenshot and store in LanceDB."""
-        table = self._db()
-        embedder = self._embedder()
+    # ── Cognee-powered memory operations ─────────────────────────────
 
+    def process_image(self, path: str, user_note: str = "") -> str:
+        """Run vision model on a screenshot, then store in Cognee memory graph."""
+
+        # 1. Get description from vision model (unchanged)
         desc = ""
         try:
             llm = self._llm()
@@ -212,57 +335,101 @@ class AIManager:
                      "content": [{"type": "image_url",
                                   "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]},
                 ],
-                max_tokens=1024,        # More tokens for thorough analysis
+                max_tokens=1024,
                 repeat_penalty=1.2,
             )
             desc = resp["choices"][0]["message"]["content"]
         except Exception as exc:
             desc = f"Auto-description failed for {Path(path).name}: {exc}"
 
-        # Append user note if provided — this makes the user's personal context
-        # searchable alongside the AI-generated vision description
+        # Append user note if provided
         if user_note and user_note.strip():
             desc = desc + f"\n\n**User Note:** {user_note.strip()}"
 
-        vec = embedder.encode(desc).tolist()
-        table.add([{
-            "vector": vec,
-            "text": desc,
-            "image_path": str(path),
-            "timestamp": datetime.now().isoformat(),
-        }])
+        # 2. Format text with embedded source metadata for retrieval
+        ts = datetime.now().isoformat()
+        memory_text = (
+            f"[Source: {Path(path).name} | Path: {path} | Time: {ts}]\n\n"
+            f"{desc}"
+        )
+
+        # 3. Store in Cognee (graph + vector + relational)
+        try:
+            _run_async(cognee.add(memory_text, dataset_name="context_memory"))
+            _run_async(cognee.cognify())
+            print(f"[Cognee] Stored memory for {Path(path).name}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[Cognee] Storage error: {exc}", file=sys.stderr)
+
+        # 4. Track in metadata ledger (for vault UI and sync)
+        self._ledger.add(ts, desc, str(path))
+
         return desc
 
     def search(self, query: str) -> list[dict]:
-        table = self._db()
-        vec = self._embedder().encode(query).tolist()
-        rows = table.search(vec).limit(3).to_list()
-        return [
-            {"path": r["image_path"],
-             "text": r["text"],
-             "score": float(r.get("_distance", 0.0))}
-            for r in rows
-        ]
+        """Query Cognee's unified memory and return results."""
+        try:
+            from cognee import SearchType
+            raw_results = _run_async(
+                cognee.search(
+                    query_text=query,
+                    datasets=["context_memory"],
+                    query_type=SearchType.CHUNKS,
+                )
+            )
+
+            results = []
+            for r in raw_results:
+                text = _extract_text(r)
+                image_path = _extract_image_path(text)
+                results.append({
+                    "path": image_path,
+                    "text": text,
+                    "score": 1.0,
+                })
+
+            return results[:3]
+
+        except Exception as exc:
+            print(f"[Cognee] Search error: {exc}", file=sys.stderr)
+            return []
 
     def ask(self, query: str) -> dict:
-        """Full RAG: search DB → use Gemma4 to generate answer from context."""
+        """Full RAG: search Cognee memory → generate answer with local Gemma4."""
         results = self.search(query)
         if not results:
-            return {"answer": "I couldn't find any relevant memories. Try taking some screenshots first!", "sources": []}
+            return {
+                "answer": "I couldn't find any relevant memories. "
+                          "Try taking some screenshots first!",
+                "sources": [],
+            }
 
         ctx = "\n".join(
-            f"- {r['text'][:800]}" for r in results if r['text'].strip()
+            f"- {r['text'][:800]}" for r in results if r["text"].strip()
         )
         if not ctx:
-            return {"answer": "I found screenshots but they had no extractable text.", "sources": results}
+            return {
+                "answer": "I found screenshots but they had no extractable text.",
+                "sources": results,
+            }
 
         try:
             llm = self._llm()
 
-            # Use chat completion for better instruction following
             messages = [
-                {"role": "system", "content": "You are a helpful memory assistant. Answer the user's question using ONLY the provided memories. Be conversational and concise. If you don't know the answer, say so."},
-                {"role": "user", "content": f"Here are my memories:\n{ctx}\n\nQuestion: {query}"}
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a helpful memory assistant. Answer the user's "
+                        "question using ONLY the provided memories. Be "
+                        "conversational and concise. If you don't know the "
+                        "answer, say so."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Here are my memories:\n{ctx}\n\nQuestion: {query}",
+                },
             ]
 
             resp = llm.create_chat_completion(
@@ -270,9 +437,9 @@ class AIManager:
                 max_tokens=512,
                 temperature=0.3,
                 repeat_penalty=1.2,
-                stream=True
+                stream=True,
             )
-            
+
             full_answer = ""
             for chunk in resp:
                 if "choices" in chunk and len(chunk["choices"]) > 0:
@@ -281,45 +448,70 @@ class AIManager:
                         text = delta["content"]
                         full_answer += text
                         _send({
-                            "status": "success", 
-                            "action": "ask_chunk", 
+                            "status": "success",
+                            "action": "ask_chunk",
                             "chunk": text,
-                            "query": query
+                            "query": query,
                         })
-            
+
             answer = full_answer.strip()
+            if not answer:
+                raise ValueError("LLM generated an empty response")
 
         except Exception as exc:
             # Fallback: present the extracted memories directly (no LLM needed)
-            try:
-                llm.chat_handler = saved_handler
-            except Exception:
-                pass
-
             parts = []
             for i, r in enumerate(results, 1):
-                t = r['text'].strip()
+                t = r["text"].strip()
                 if t:
-                    parts.append(f"**Memory {i}:**\n{t[:600]}")
+                    # Clean up some formatting
+                    t_clean = t.replace("nbsp", "").strip()
+                    parts.append(f"**Memory {i}:**\n{t_clean[:600]}")
             if parts:
-                answer = f"Here's what I found for \"{query}\":\n\n" + "\n\n".join(parts)
+                answer = (
+                    f"Here are the memories I found for \"{query}\":\n\n"
+                    + "\n\n".join(parts)
+                )
             else:
                 answer = f"Error generating answer: {exc}"
 
         return {"answer": answer, "sources": results}
 
+    # ── Sync-compatible helpers ──────────────────────────────────────
+
+    def get_entry_count(self) -> int:
+        """Return total number of stored memories."""
+        return self._ledger.count()
+
+    def get_all_entries(self) -> list[dict]:
+        """Return all memory entries (sorted newest-first)."""
+        return self._ledger.get_all()
+
+    def get_dedup_keys(self) -> set:
+        """Return text prefixes for deduplication during sync."""
+        return self._ledger.get_dedup_keys()
+
+    def import_text_entry(self, text: str):
+        """Import a single text entry (e.g. from sync). Adds to Cognee + ledger."""
+        ts = datetime.now().isoformat()
+        try:
+            _run_async(cognee.add(text, dataset_name="context_memory"))
+        except Exception as e:
+            print(f"[Cognee] Import add error: {e}", file=sys.stderr)
+        self._ledger.add(ts, text, "")
+
+    def batch_cognify(self):
+        """Run cognify on all pending data (call after batch imports)."""
+        try:
+            _run_async(cognee.cognify())
+            print("[Cognee] Batch cognify complete", file=sys.stderr)
+        except Exception as e:
+            print(f"[Cognee] Batch cognify error: {e}", file=sys.stderr)
+
 
 # ── main event loop ─────────────────────────────────────────────────
 def main():
     mgr = AIManager()
-
-    # Pre-initialize LanceDB and Embedder in the main thread to prevent GIL/import deadlocks in the background HTTP server
-    try:
-        mgr._db()
-        mgr._embedder()
-    except Exception as exc:
-        import sys
-        print(f"[AIManager] Failed to pre-init DB/Embedder: {exc}", file=sys.stderr)
 
     # Start the sync HTTP server in a background thread
     try:
@@ -327,7 +519,6 @@ def main():
         set_ai_manager(mgr)
         start_sync_server()
     except Exception as exc:
-        import sys
         print(f"[SyncServer] Failed to import/start: {exc}", file=sys.stderr)
 
     while True:
@@ -353,35 +544,27 @@ def main():
                        "query": q, "results": mgr.search(q)})
 
             elif action == "get_all_memories":
-                table = mgr._db()
                 try:
-                    rows = table.to_pandas()
-                    memories = []
-                    for _, row in rows.iterrows():
-                        memories.append({
-                            "timestamp": str(row.get("timestamp", "")),
-                            "text": str(row.get("text", "")),
-                            "image_path": str(row.get("image_path", ""))
-                        })
-                    # Sort by timestamp descending
-                    memories.sort(key=lambda x: x["timestamp"], reverse=True)
-                    _send({"status": "success", "action": "get_all_memories", "memories": memories})
+                    memories = mgr.get_all_entries()
+                    _send({"status": "success", "action": "get_all_memories",
+                           "memories": memories})
                 except Exception as e:
-                    _send({"status": "error", "action": "get_all_memories", "message": str(e)})
+                    _send({"status": "error", "action": "get_all_memories",
+                           "message": str(e)})
 
             elif action == "delete_memory":
                 timestamp = req.get("timestamp")
                 if not timestamp:
-                    _send({"status": "error", "action": "delete_memory", "message": "Missing timestamp"})
+                    _send({"status": "error", "action": "delete_memory",
+                           "message": "Missing timestamp"})
                     continue
-                table = mgr._db()
                 try:
-                    # Escape quotes just in case, though ISO string shouldn't have them
-                    ts_safe = timestamp.replace("'", "''")
-                    table.delete(f"timestamp = '{ts_safe}'")
-                    _send({"status": "success", "action": "delete_memory", "timestamp": timestamp})
+                    mgr._ledger.delete_by_timestamp(timestamp)
+                    _send({"status": "success", "action": "delete_memory",
+                           "timestamp": timestamp})
                 except Exception as e:
-                    _send({"status": "error", "action": "delete_memory", "message": str(e)})
+                    _send({"status": "error", "action": "delete_memory",
+                           "message": str(e)})
 
             elif action == "ask":
                 q = req["query"]
@@ -393,12 +576,14 @@ def main():
             elif action == "set_gpu_mode":
                 use_gpu = req.get("use_gpu", False)
                 mgr.set_gpu_mode(use_gpu)
-                _send({"status": "success", "action": "set_gpu_mode", "use_gpu": use_gpu})
+                _send({"status": "success", "action": "set_gpu_mode",
+                       "use_gpu": use_gpu})
 
             elif action == "toggle_auto_sync":
                 enabled = req.get("enabled", True)
                 set_auto_sync_enabled(enabled)
-                _send({"status": "success", "action": "toggle_auto_sync", "enabled": enabled})
+                _send({"status": "success", "action": "toggle_auto_sync",
+                       "enabled": enabled})
 
             elif action == "sync_status":
                 try:
@@ -409,11 +594,7 @@ def main():
                     ip = "unknown"
                     port = 8473
                     paired_ip = None
-                count = 0
-                try:
-                    count = mgr._db().count_rows()
-                except Exception:
-                    pass
+                count = mgr.get_entry_count()
                 _send({"status": "success", "action": "sync_status",
                        "ip": ip, "port": port, "entryCount": count,
                        "pairedIp": paired_ip,
@@ -433,17 +614,7 @@ def main():
                         remote_data = json.loads(resp.read().decode())
 
                     remote_entries = remote_data.get("entries", [])
-                    table = mgr._db()
-                    embedder = mgr._embedder()
-
-                    # Get existing text keys for dedup
-                    existing = set()
-                    try:
-                        rows = table.to_pandas()
-                        for _, row in rows.iterrows():
-                            existing.add(str(row.get("text", ""))[:80].lower())
-                    except Exception:
-                        pass
+                    existing = mgr.get_dedup_keys()
 
                     imported = 0
                     skipped = 0
@@ -453,41 +624,39 @@ def main():
                         if text_key in existing:
                             skipped += 1
                             continue
-                        vec = embedder.encode(text).tolist()
-                        table.add([{
-                            "vector": vec,
-                            "text": text,
-                            "image_path": "",
-                            "timestamp": datetime.now().isoformat(),
-                        }])
+                        mgr.import_text_entry(text)
                         existing.add(text_key)
                         imported += 1
 
+                    # Batch cognify all imported entries at once
+                    if imported > 0:
+                        mgr.batch_cognify()
+
                     # 2. Push local entries to remote
-                    local_rows = table.to_pandas()
-                    local_entries = []
-                    for _, row in local_rows.iterrows():
-                        ts_str = str(row.get("timestamp", ""))
+                    local_entries = mgr.get_all_entries()
+                    push_entries = []
+                    for entry in local_entries:
+                        ts_str = entry.get("timestamp", "")
                         try:
-                            # Convert ISO string to epoch ms
-                            ts_epoch = int(datetime.fromisoformat(ts_str).timestamp() * 1000)
+                            ts_epoch = int(
+                                datetime.fromisoformat(ts_str).timestamp() * 1000
+                            )
                         except Exception:
                             ts_epoch = 0
-                            
-                        local_entries.append({
-                            "text": str(row.get("text", "")),
+                        push_entries.append({
+                            "text": entry.get("text", ""),
                             "packageName": "pc",
                             "timestamp": ts_epoch,
                             "screenshotFilename": "",
                             "sourceDevice": "pc",
                         })
 
-                    push_body = json.dumps({"entries": local_entries}).encode("utf-8")
+                    push_body = json.dumps({"entries": push_entries}).encode("utf-8")
                     push_req = urllib.request.Request(
                         f"{base_url}/sync/entries",
                         data=push_body,
                         headers={"Content-Type": "application/json"},
-                        method="POST"
+                        method="POST",
                     )
                     with urllib.request.urlopen(push_req, timeout=30) as resp:
                         push_result = json.loads(resp.read().decode())
@@ -495,7 +664,7 @@ def main():
                     exported = push_result.get("imported", 0)
 
                     # Pair successfully
-                    save_paired_ip(ip)
+                    save_paired_ip(target_ip)
 
                     _send({"status": "success", "action": "sync_with",
                            "imported": imported, "exported": exported,

@@ -1,6 +1,6 @@
 <img width="1080" height="412" alt="Frame 3" src="https://github.com/user-attachments/assets/88438580-9f87-400a-b5f5-a3a0f90dd466" />
 
-Anchor is an offline-first, humane digital memory assistant that continuously indexes what you see and makes it instantly searchable. Built with custom local AI models, it enables you to capture screenshots, index their contents using optical character recognition (OCR) and multimodal vision processing, and ask questions through a conversational RAG (Retrieval-Augmented Generation) assistant.
+Anchor is an offline-first digital memory assistant that continuously indexes what you see and makes it instantly searchable. Built with custom local AI models, it enables you to capture screenshots, index their contents using optical character recognition (OCR) and multimodal vision processing, and ask questions through a conversational RAG (Retrieval-Augmented Generation) assistant.
 
 It consists of two synchronized clients:
 - **Desktop Application** (Tauri + React/Vite + Python AI sidecar)
@@ -8,29 +8,32 @@ It consists of two synchronized clients:
 
 ---
 
-## 🚀 Key Features
+## Key Features
 
 *   **Continuous Screen Indexing**: Capture your screen via a system shortcut (`Alt + S` on Desktop) or hardware buttons (on Android) to run visual analysis.
 *   **Local Multimodal AI**:
     *   **Desktop**: Powered by `Gemma-4 Vision` (via `llama-cpp-python`) running fully offline.
     *   **Android**: Powered by a highly optimized mobile variant running on-device.
-*   **Vector Semantic Search**: Combines `LanceDB` and `SentenceTransformers` embeddings (`all-MiniLM-L6-v2`) to let you query memories conceptually, rather than just matching keyword exactness.
-*   **Cross-Device Synchronization**: Offline pairing over local WiFi networks using Network Service Discovery (mDNS/NSD). Auto-syncs screen captures and OCR database indices between your PC and Android phone.
-*   **GPU Acceleration**: Toggleable CPU/GPU execution mode for ultra-fast screenshot vectorization.
-*   **Edge-to-Edge Design System**: Standardized on the premium, dark-themed "Funnel Display" visual language across both platforms.
+*   **GraphRAG Cognitive Memory**: Integrates `Cognee` as a local cognitive memory framework. Cognee automatically parses screenshot descriptions into:
+    *   A relational database (**SQLite**) for document provenance and logs.
+    *   A vector database (**LanceDB** via **FastEmbed** semantic embeddings) for vector similarity searches.
+    *   A graph database (**Kuzu DB**) representing entities and relationships extracted via a local LLM.
+*   **Cross-Device Synchronization**: Offline pairing over local WiFi networks using Network Service Discovery (mDNS/NSD). Auto-syncs screen captures and memory indexes between your PC and Android phone.
+*   **GPU Acceleration**: Toggleable CPU/GPU execution mode for screenshot vectorization and LLM inference.
+*   **Premium Design System**: Standardized on the premium, dark-themed "Funnel Display" visual language across both platforms.
 
 ---
 
-## 📱 Tested Hardware & Specifications
+## Tested Hardware & Specifications
 
 *   **Android Client**: Samsung Galaxy S24 (8GB RAM, Snapdragon processor).
-*   **Windows Client**: Windows 11 with NVIDIA GPU (CUDA Toolkit v12.4).
+*   **Windows Client**: Windows 11 with NVIDIA GPU (4GB+ VRAM, CUDA Toolkit v12.4).
 
 ---
 
-## ⚡ GPU Acceleration Support
+## GPU Acceleration Support
 
-On Windows, Anchor supports hardware acceleration for visual processing.
+On Windows, Anchor supports hardware acceleration for visual processing and inference.
 *   **Supported GPUs**: NVIDIA GPUs with **CUDA Toolkit v12.4**.
 *   **Setup for CUDA Acceleration**:
     1. Install [NVIDIA CUDA Toolkit v12.4](https://developer.nvidia.com/cuda-downloads).
@@ -48,7 +51,7 @@ On Windows, Anchor supports hardware acceleration for visual processing.
 
 ---
 
-## 💻 Windows Setup & Run Guide
+## Windows Setup & Run Guide
 
 ### 1. Prerequisites
 Ensure you have the following installed:
@@ -56,12 +59,13 @@ Ensure you have the following installed:
 *   [Python 3.10+](https://www.python.org/)
 *   [Rust Compiler & Cargo](https://www.rust-lang.org/tools/install)
 *   [Git](https://git-scm.com/)
+*   [Ollama](https://ollama.com/) (For local cognitive memory graph extraction)
 
 ### 2. Sidecar AI Dependency Installation
 Navigate to the root directory and install the Python backend requirements:
 ```bash
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-pip install sentence-transformers lancedb pyarrow pandas pillow xcap requests flask
+pip install "cognee[fastembed]" llama-cpp-python xcap requests flask
 ```
 
 ### 3. Model Files Setup
@@ -74,7 +78,15 @@ Anchor expects the offline vision models to reside in your local AppData folder:
 2. Open the destination folder on Windows by pressing `Win + R`, typing `%localappdata%\com.contextmemory.app\models`, and pressing **Enter**.
 3. Place both downloaded files inside that `models` directory.
 
-### 4. Running the Desktop App
+### 4. Ollama Setup
+The memory extraction engine utilizes Ollama to populate the knowledge graph:
+1. Open a command prompt or terminal and download the lightweight LLM:
+   ```bash
+   ollama pull qwen2.5:0.5b
+   ```
+2. Keep the Ollama application running in the background.
+
+### 5. Running the Desktop App
 Install Node packages and launch the Tauri dev environment:
 ```bash
 # Install UI packages
@@ -86,7 +98,7 @@ npm run tauri dev
 
 ---
 
-## 🤖 Android Setup & Run Guide
+## Android Setup & Run Guide
 
 ### 1. Prerequisites
 *   [Android Studio (Koala or newer)](https://developer.android.com/studio)
@@ -109,7 +121,7 @@ Anchor on Android uses an Accessibility Service to capture screen details secure
 
 ### 4. Deploying On-Device AI Models
 1. **Automatic Setup (Recommended)**:
-   * When you launch the Android app for the first time, it checks for the model. If missing, it opens a premium download screen to download `gemma-4-E2B-it.litertlm` automatically from your Hugging Face repository: [vinay7525/Gemma4_e2b_it_litertlm](https://huggingface.co/vinay7525/Gemma4_e2b_it_litertlm/tree/main).
+   * When you launch the Android app for the first time, it checks for the model. If missing, it opens a download screen to fetch `gemma-4-E2B-it.litertlm` automatically from the Hugging Face repository: [vinay7525/Gemma4_e2b_it_litertlm](https://huggingface.co/vinay7525/Gemma4_e2b_it_litertlm/tree/main).
 2. **Manual Push (Optional)**:
    * Download the file `gemma-4-E2B-it.litertlm` manually and push it to the app's external files directory:
      ```bash
@@ -118,7 +130,7 @@ Anchor on Android uses an Accessibility Service to capture screen details secure
 
 ---
 
-## 🔄 Cross-Device Synchronization Guide
+## Cross-Device Synchronization Guide
 
 To sync screen captures between your desktop app and your Samsung Galaxy S24:
 

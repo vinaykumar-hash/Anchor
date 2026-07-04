@@ -129,8 +129,7 @@ class SyncHandler(BaseHTTPRequestHandler):
         count = 0
         if mgr:
             try:
-                table = mgr._db()
-                count = table.count_rows()
+                count = mgr.get_entry_count()
             except Exception:
                 pass
         self._send_json({
@@ -148,13 +147,12 @@ class SyncHandler(BaseHTTPRequestHandler):
             self._send_json({"entries": []})
             return
         try:
-            table = mgr._db()
-            rows = table.to_pandas()
+            entries = mgr.get_all_entries()
             manifest = []
-            for _, row in rows.iterrows():
+            for entry in entries:
                 manifest.append({
-                    "timestamp": row.get("timestamp", ""),
-                    "textHash": hash(str(row.get("text", ""))[:80]),
+                    "timestamp": entry.get("timestamp", ""),
+                    "textHash": hash(entry.get("text", "")[:80]),
                 })
             self._send_json({"entries": manifest})
         except Exception as e:
@@ -166,13 +164,12 @@ class SyncHandler(BaseHTTPRequestHandler):
             self._send_json({"entries": []})
             return
         try:
-            table = mgr._db()
-            rows = table.to_pandas()
+            all_entries = mgr.get_all_entries()
             entries = []
-            for _, row in rows.iterrows():
-                text = str(row.get("text", ""))
-                image_path = str(row.get("image_path", ""))
-                timestamp_str = str(row.get("timestamp", ""))
+            for entry in all_entries:
+                text = entry.get("text", "")
+                image_path = entry.get("image_path", "")
+                timestamp_str = entry.get("timestamp", "")
 
                 # Try to parse timestamp for filtering
                 try:
@@ -207,17 +204,8 @@ class SyncHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(content_length).decode("utf-8")
             data = json.loads(body)
 
-            table = mgr._db()
-            embedder = mgr._embedder()
-
-            # Get existing timestamps for dedup
-            existing = set()
-            try:
-                rows = table.to_pandas()
-                for _, row in rows.iterrows():
-                    existing.add(str(row.get("text", ""))[:80].lower())
-            except Exception:
-                pass
+            # Get existing text keys for dedup
+            existing = mgr.get_dedup_keys()
 
             imported = 0
             skipped = 0
@@ -230,16 +218,14 @@ class SyncHandler(BaseHTTPRequestHandler):
                     skipped += 1
                     continue
 
-                # Re-embed using local model
-                vec = embedder.encode(text).tolist()
-                table.add([{
-                    "vector": vec,
-                    "text": text,
-                    "image_path": "",
-                    "timestamp": datetime.now().isoformat(),
-                }])
+                # Import via Cognee + ledger
+                mgr.import_text_entry(text)
                 existing.add(text_key)
                 imported += 1
+
+            # Batch cognify all imported entries
+            if imported > 0:
+                mgr.batch_cognify()
 
             _last_sync_time = int(datetime.now().timestamp() * 1000)
             self._send_json({
